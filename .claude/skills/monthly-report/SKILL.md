@@ -1,7 +1,7 @@
 ---
 name: monthly-report
 aliases: ["mr", "monthly"]
-description: Generate a monthly executive summary covering Jira, GitHub, calendar, dev meetings, and vault activity. Writes a report file to the vault.
+description: Generate a monthly executive summary covering Jira, GitHub, calendar, peer meeting notes (SharePoint), dev meetings, and vault activity. Writes a report file to the vault.
 allowed-tools: Read, Grep, Glob, Bash, Write, AskUserQuestion
 ---
 
@@ -35,6 +35,7 @@ Peers: Maggie (Magdala, project manager), Que (business analyst).
 - **Microsoft Graph API**: `/workspace/.claude/msgraph-helper.sh`
 - **GitHub Wiki**: `/workspace/github-wiki/` — Developer meeting agendas
 - **ITSE Playbook**: `/workspace/playbook/`
+- **SharePoint** (via Microsoft Graph): Peer meeting notes (.docx files on a shared site)
 
 ### Search Scope
 
@@ -192,7 +193,73 @@ If available:
 
 If Microsoft Graph is not configured or calls fail, skip this section entirely. The report will note that calendar data was unavailable.
 
-## Step 5: Gather GitHub Wiki Data
+## Step 5: Gather Peer Meeting Notes from SharePoint
+
+Fetch planning and refinement meeting notes written by peers (Maggie, Jason, etc.) on a shared SharePoint site. These are Word docs (.docx) containing notes for multiple meeting sessions, with one file per recurring meeting per year.
+
+### Check Availability
+
+```bash
+source /workspace/.claude/msgraph-helper.sh
+
+if msgraph_check_sharepoint_env; then
+    # Proceed with SharePoint data
+else
+    echo "SharePoint not configured — skipping peer meeting notes"
+fi
+```
+
+Requires env vars: `MSGRAPH_SHAREPOINT_URL`, `MSGRAPH_SHAREPOINT_FOLDER`
+
+### Queries
+
+If available:
+
+1. Resolve the SharePoint site and drive:
+   ```bash
+   site_id=$(msgraph_get_site_id)
+   drive_id=$(msgraph_get_drive_id "$site_id")
+   ```
+
+2. List files in the meeting notes folder:
+   ```bash
+   msgraph_list_folder "$drive_id" "$MSGRAPH_SHAREPOINT_FOLDER"
+   ```
+
+3. For each of the two meeting types (planning, refinement):
+   - Identify the file for the report year by matching the year in the filename
+   - Download the .docx:
+     ```bash
+     msgraph_download_drive_item "$drive_id" "$item_id" "/tmp/planning-YYYY.docx"
+     msgraph_docx_to_text "/tmp/planning-YYYY.docx"
+     ```
+
+### Processing
+
+Each file contains notes for an entire year, with individual meeting sessions separated by date text (manually formatted, not Word heading styles). After converting to plain text:
+
+- Scan for date boundaries using common date patterns:
+  - "Month DD, YYYY" (e.g., "January 15, 2026")
+  - "MM/DD/YYYY" or "M/D/YYYY"
+  - "YYYY-MM-DD"
+  - Other recognizable date-like patterns
+- Split the document into per-session sections based on these date boundaries
+- Keep only sessions whose dates fall within `START_DATE` to `END_DATE`
+- For each retained session, extract:
+  - Meeting date
+  - Key discussion topics
+  - Decisions made
+  - Action items assigned
+- Store extracted text for inclusion in the report (Step 8) and full text for Appendix E
+
+### Resilience
+
+- If `MSGRAPH_SHAREPOINT_URL` or `MSGRAPH_SHAREPOINT_FOLDER` are not set, skip entirely with a note
+- If site or drive resolution fails, warn and continue without peer notes
+- If a specific meeting file isn't found for the report year, warn and continue
+- If a file downloads but fails to convert, warn and continue
+
+## Step 6: Gather GitHub Wiki Data
 
 Search for developer meeting agendas in the report period.
 
@@ -209,7 +276,7 @@ Use Glob to find files matching `Developer-Meeting-Agenda-YYYY-MM-*.md` in `/wor
 - Extract key discussion topics, decisions, and action items from each
 - Store summaries for the Developer Meetings section and full content for Appendix D
 
-## Step 6: Gather Vault Data
+## Step 7: Gather Vault Data
 
 Search the vault for activity in the report period.
 
@@ -250,7 +317,7 @@ Group vault findings by theme:
 - **Compliance & Security**: GDPR/CCPA/FERPA requests, security advisories, audits
 - **Testing & QA**: Automated testing, manual testing, regression, accessibility
 
-## Step 7: Synthesize and Write Report
+## Step 8: Synthesize and Write Report
 
 Combine all gathered data into a single report file.
 
@@ -340,6 +407,21 @@ Use specific numbers where available (X tickets resolved, Y PRs merged, etc.)}
 - {Decisions made}
 - {Action items assigned}
 
+## Peer Meeting Notes
+
+{Summary of planning and refinement meeting notes from the shared SharePoint site.
+ Only include this section if SharePoint data was available.
+ For each meeting type, summarize key topics, decisions, and action items
+ from sessions that occurred during the report period.}
+
+### Planning Meetings
+{Per-session summaries with dates. For each session in the period:}
+- **{date}**: {Key topics, decisions, action items}
+
+### Refinement Meetings
+{Per-session summaries with dates. For each session in the period:}
+- **{date}**: {Key topics, decisions, action items}
+
 ## Tasks Completed
 
 **Total tasks completed**: {count}
@@ -400,6 +482,21 @@ Use specific numbers where available (X tickets resolved, Y PRs merged, etc.)}
 
 ### {date} — Developer Meeting
 {Full summary of agenda topics, discussions, and outcomes}
+
+## Appendix E: Peer Meeting Summaries
+
+{Per-session summaries from SharePoint planning and refinement docs.
+ Only include if SharePoint data was available.}
+
+### Planning — {MONTH_LABEL}
+{For each planning session in the period:}
+#### {date} — Planning
+{Full summary of topics discussed, decisions made, and action items}
+
+### Refinement — {MONTH_LABEL}
+{For each refinement session in the period:}
+#### {date} — Refinement
+{Full summary of topics discussed, decisions made, and action items}
 ```
 
 ### Writing Guidelines
@@ -407,10 +504,11 @@ Use specific numbers where available (X tickets resolved, Y PRs merged, etc.)}
 - **Executive Summary**: Write this last, after all data is gathered. Synthesize the most impactful items. A skip-level reader should understand team value from this section alone.
 - **Key Accomplishments**: Be specific. "Resolved 15 Portal tickets including critical SSO bug" is better than "Worked on Portal tickets."
 - **Activity by Project**: Only include projects that had activity. Skip projects with zero activity.
+- **Peer Meeting Notes**: If SharePoint data unavailable, note this and skip the section. When available, fold key planning/refinement insights into the Executive Summary and Key Accomplishments where relevant.
 - **Meetings**: If calendar data unavailable, note this and skip the detailed counts. Still include dev meeting summaries from wiki data.
 - **Appendices**: Include all raw data so the user can reference specifics. These are for the user's benefit, not necessarily shared with the skip-level.
 
-## Step 8: Confirm
+## Step 9: Confirm
 
 After writing the report file:
 
@@ -421,10 +519,12 @@ After writing the report file:
    - Total meetings (if available)
    - Total tasks completed
    - Dev meetings summarized
+   - Peer meeting sessions summarized (if available)
 3. Note any data sources that were unavailable:
    - "Jira data: available / unavailable"
    - "GitHub data: available / unavailable"
    - "Calendar data: available / unavailable (Microsoft Graph not configured)"
+   - "SharePoint peer notes: available / unavailable (MSGRAPH_SHAREPOINT_URL not configured)"
 
 Suggest the user review the Executive Summary and Key Accomplishments sections, as those are the most impactful for the skip-level audience and may benefit from personal edits.
 
@@ -437,11 +537,12 @@ The skill should produce a useful report even if some data sources are unavailab
 2. **GitHub Wiki** (always available) — dev meeting agendas
 3. **Jira API** (usually available) — ticket activity
 4. **GitHub API** (usually available) — PR and issue activity
-5. **Microsoft Graph** (optional) — calendar data
+5. **Microsoft Graph Calendar** (optional) — calendar data
+6. **SharePoint Peer Notes** (optional) — planning and refinement meeting notes from peers
 
 ### Parallelism
 
-Steps 2, 3, 4, 5, and 6 are independent and can run in parallel where tooling allows.
+Steps 2, 3, 4, 5, 6, and 7 are independent and can run in parallel where tooling allows. Steps 4 and 5 both use Microsoft Graph auth but are otherwise independent of each other.
 
 ### Date Handling
 
@@ -479,18 +580,19 @@ User: /monthly-report
 3. Query Jira: resolved/created/updated tickets across 6 projects
 4. Query GitHub: merged PRs, opened PRs, closed issues
 5. Query Microsoft Graph: calendar events (or skip if not configured)
-6. Read GitHub wiki: dev meeting agendas for January
-7. Search vault: completed tasks, meeting notes, accomplishments
-8. Synthesize all data into report
-9. Write to "monthly report 2026-01.md"
-10. Display summary stats and confirm
+6. Fetch peer meeting notes from SharePoint (or skip if not configured)
+7. Read GitHub wiki: dev meeting agendas for January
+8. Search vault: completed tasks, meeting notes, accomplishments
+9. Synthesize all data into report
+10. Write to "monthly report 2026-01.md"
+11. Display summary stats and confirm
 ```
 
 ```
 User: /mr 2025-12
 
 1. Determine report period: December 2025 (2025-12-01 to 2025-12-31)
-2-10. Same as above but for December
+2-11. Same as above but for December
 ```
 
 ### Partial Data Example
@@ -503,8 +605,9 @@ User: /monthly
 3. Jira: success — 47 resolved, 23 created
 4. GitHub: success — 31 PRs merged, 12 issues closed
 5. Microsoft Graph: SKIP — env vars not set
-6. Wiki: 2 dev meeting agendas found
-7. Vault: 28 tasks completed, 6 meeting note sections
-8. Write report (calendar sections note "data unavailable")
-9. Confirm: "Report written. Note: Calendar data unavailable (Microsoft Graph not configured)."
+6. SharePoint: SKIP — MSGRAPH_SHAREPOINT_URL not set
+7. Wiki: 2 dev meeting agendas found
+8. Vault: 28 tasks completed, 6 meeting note sections
+9. Write report (calendar and peer notes sections note "data unavailable")
+10. Confirm: "Report written. Note: Calendar data and SharePoint peer notes unavailable."
 ```

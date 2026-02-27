@@ -6,19 +6,23 @@
 #   MSGRAPH_CLIENT_ID   - Azure AD app registration client ID
 #   MSGRAPH_TENANT_ID   - Azure AD tenant ID
 #
+# Optional env vars (for SharePoint access):
+#   MSGRAPH_SHAREPOINT_URL    - SharePoint site URL (e.g., https://tenant.sharepoint.com/sites/IT-Team)
+#   MSGRAPH_SHAREPOINT_FOLDER - Folder path within the default document library (e.g., Meeting Notes)
+#
 # Azure AD Setup (one-time, performed by the user):
 #   1. Azure Portal > App registrations > New registration
 #   2. Name: "Claude Code Obsidian", single-tenant, public client
 #   3. Redirect URI: https://login.microsoftonline.com/common/oauth2/nativeclient
 #   4. Enable "Allow public client flows" under Authentication
-#   5. API permissions (delegated): Calendars.Read, Files.Read.All, User.Read, offline_access
+#   5. API permissions (delegated): Calendars.Read, Files.Read.All, Sites.Read.All, User.Read, offline_access
 #   6. Grant admin consent
 #   7. Set MSGRAPH_CLIENT_ID and MSGRAPH_TENANT_ID as container env vars
 #
 # Token storage: ~/.msgraph-tokens.json
 
 MSGRAPH_TOKEN_FILE="${HOME}/.msgraph-tokens.json"
-MSGRAPH_SCOPES="Calendars.Read Files.Read.All User.Read offline_access"
+MSGRAPH_SCOPES="Calendars.Read Files.Read.All Sites.Read.All User.Read offline_access"
 
 # Check required env vars are set
 # Usage: msgraph_check_env
@@ -312,4 +316,100 @@ msgraph_docx_to_text() {
     fi
 
     pandoc -f docx -t plain --wrap=none "$docx_path"
+}
+
+# --- SharePoint helpers ---
+
+# Check SharePoint-specific env vars are set
+# Usage: msgraph_check_sharepoint_env
+msgraph_check_sharepoint_env() {
+    msgraph_check_env || return 1
+    if [ -z "$MSGRAPH_SHAREPOINT_URL" ]; then
+        echo "Error: MSGRAPH_SHAREPOINT_URL not set" >&2
+        return 1
+    fi
+    if [ -z "$MSGRAPH_SHAREPOINT_FOLDER" ]; then
+        echo "Error: MSGRAPH_SHAREPOINT_FOLDER not set" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Resolve a SharePoint site URL to a Graph site ID
+# Uses MSGRAPH_SHAREPOINT_URL env var
+# Usage: site_id=$(msgraph_get_site_id)
+# Output: site ID string (e.g., "tenant.sharepoint.com,guid,guid")
+msgraph_get_site_id() {
+    if [ -z "$MSGRAPH_SHAREPOINT_URL" ]; then
+        echo "Error: MSGRAPH_SHAREPOINT_URL not set" >&2
+        return 1
+    fi
+
+    # Parse hostname and path from the URL
+    # e.g., https://tenant.sharepoint.com/sites/IT-Team -> hostname=tenant.sharepoint.com, path=/sites/IT-Team
+    local hostname site_path
+    hostname=$(echo "$MSGRAPH_SHAREPOINT_URL" | sed -E 's|^https?://([^/]+).*|\1|')
+    site_path=$(echo "$MSGRAPH_SHAREPOINT_URL" | sed -E 's|^https?://[^/]+(/.*)|\1|')
+
+    # Remove trailing slash if present
+    site_path="${site_path%/}"
+
+    local response
+    response=$(msgraph_api_get "https://graph.microsoft.com/v1.0/sites/${hostname}:${site_path}") || return 1
+
+    echo "$response" | jq -r '.id'
+}
+
+# Get the default document library drive ID for a site
+# Usage: drive_id=$(msgraph_get_drive_id "$site_id")
+# Output: drive ID string
+msgraph_get_drive_id() {
+    local site_id="$1"
+    if [ -z "$site_id" ]; then
+        echo "Error: site_id required" >&2
+        return 1
+    fi
+
+    local response
+    response=$(msgraph_api_get "https://graph.microsoft.com/v1.0/sites/${site_id}/drive") || return 1
+
+    echo "$response" | jq -r '.id'
+}
+
+# List .docx files in a folder within a drive
+# Usage: msgraph_list_folder "$drive_id" "Meeting Notes"
+# Output: JSON array of file objects with id, name, lastModifiedDateTime
+msgraph_list_folder() {
+    local drive_id="$1"
+    local folder_path="$2"
+
+    if [ -z "$drive_id" ] || [ -z "$folder_path" ]; then
+        echo "Error: drive_id and folder_path required" >&2
+        return 1
+    fi
+
+    # URL-encode the folder path (spaces -> %20)
+    local encoded_path
+    encoded_path=$(echo "$folder_path" | sed 's/ /%20/g')
+
+    local response
+    response=$(msgraph_api_get "https://graph.microsoft.com/v1.0/drives/${drive_id}/root:/${encoded_path}:/children?\$select=id,name,lastModifiedDateTime,file&\$top=200") || return 1
+
+    # Filter to .docx files only
+    echo "$response" | jq '[.value[] | select(.name | test("\\.docx$"; "i")) | {id: .id, name: .name, lastModified: .lastModifiedDateTime}]'
+}
+
+# Download a file from a drive by item ID
+# Usage: msgraph_download_drive_item "$drive_id" "$item_id" "/tmp/file.docx"
+msgraph_download_drive_item() {
+    local drive_id="$1"
+    local item_id="$2"
+    local output_path="$3"
+
+    if [ -z "$drive_id" ] || [ -z "$item_id" ] || [ -z "$output_path" ]; then
+        echo "Error: drive_id, item_id, and output_path required" >&2
+        return 1
+    fi
+
+    msgraph_download_file "https://graph.microsoft.com/v1.0/drives/${drive_id}/items/${item_id}/content" "$output_path"
 }
